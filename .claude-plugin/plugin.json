@@ -1,0 +1,22 @@
+{
+  "name": "claude-load-aware",
+  "version": "0.1.0",
+  "description": "Adds machine load, memory use, swap use and disk I/O pressure to the current Claude Code turn when any of them changes band.",
+  "author": {
+    "name": "Nicolas Marchildon",
+    "url": "https://github.com/elecnix"
+  },
+  "homepage": "https://github.com/elecnix/claude-load-aware",
+  "repository": "https://github.com/elecnix/claude-load-aware",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "hooks",
+    "load-average",
+    "memory",
+    "swap",
+    "psi",
+    "io-pressure",
+    "monitoring"
+  ]
+}

@@ -54,7 +54,22 @@ The schema entries come from the strings embedded in the 2.1.308 binary, so they
 
 ## Install
 
-Node 22.18 or later runs `hook.ts` directly, because it strips TypeScript types without a build step. Clone the repository, then add the two hooks to a Claude Code settings file such as `~/.claude/settings.json`, and replace the path with the clone's location:
+### As a Claude Code plugin
+
+This repository is a Claude Code plugin, and the [elecnix marketplace](https://github.com/elecnix/claude-plugins) lists it. Add that marketplace once, then install the plugin:
+
+```sh
+claude plugin marketplace add elecnix/claude-plugins
+claude plugin install claude-load-aware@elecnix-plugins
+```
+
+An install needs no settings edit. The plugin ships `.claude-plugin/plugin.json`, and Claude Code loads `hooks/hooks.json` from the installed plugin by itself; in that file `${CLAUDE_PLUGIN_ROOT}` stands for the directory Claude Code installed the plugin into. The file registers the two sampling events and nothing else. The marketplace entry follows `main`, so `claude plugin update claude-load-aware@elecnix-plugins` installs the current commit.
+
+Node 22.18 or later is required, because the hook runs `hook.ts` directly and Node strips TypeScript types from that release. The command the plugin registers is `hooks/run.mjs`, plain JavaScript that checks for type stripping before it imports any TypeScript, so an older Node gets a line naming the version it ran instead of a syntax error. At a prompt that line appears as a `systemMessage`, which Claude Code shows to the user and keeps out of the model's context. A tool call stays quiet, so the warning is not repeated on every tool.
+
+### By hand
+
+The plugin needs no settings file, but the same two hooks can be wired by hand. `hook.ts` runs under Node 22.18 or later, because the runtime strips TypeScript types without a build step. Clone the repository, then add the two hooks to a Claude Code settings file such as `~/.claude/settings.json`, and replace the path with the clone's location:
 
 ```json
 {
@@ -64,7 +79,7 @@ Node 22.18 or later runs `hook.ts` directly, because it strips TypeScript types 
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/claude-load-aware/hook.ts"
+            "command": "node /path/to/claude-load-aware/hooks/run.mjs"
           }
         ]
       }
@@ -74,7 +89,7 @@ Node 22.18 or later runs `hook.ts` directly, because it strips TypeScript types 
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/claude-load-aware/hook.ts"
+            "command": "node /path/to/claude-load-aware/hooks/run.mjs"
           }
         ]
       }
@@ -83,7 +98,7 @@ Node 22.18 or later runs `hook.ts` directly, because it strips TypeScript types 
 }
 ```
 
-`examples/settings.json` repeats the snippet, and a test checks that the two match. Leave every other event unwired. `package.json` sets `private`, which stops an accidental npm publish.
+`examples/settings.json` repeats the snippet, and a test checks that the two match. The plugin and this snippet run the same entry point. Leave every other event unwired. `package.json` sets `private`, which stops an accidental npm publish.
 
 ## Bands
 
@@ -123,9 +138,9 @@ With `enabled` set to `false`, the hook exits before sampling and returns no con
 
 ## Tests against real Claude Code
 
-`npm run test:claude` runs `hook.ts` inside a real Claude Code binary when `CLAUDE_BIN` points at one, and skips otherwise. One test works without credentials. Claude Code runs `UserPromptSubmit` hooks before it calls the API, so an invalid key still shows the hook's answer in the event stream. Two more send real prompts and check that the model receives the message in the run that produced it, once at `UserPromptSubmit` and once at `PostToolUse`. They run only when `ANTHROPIC_API_KEY` is set.
+`npm run test:claude` runs `hook.ts` inside a real Claude Code binary when `CLAUDE_BIN` points at one, and skips otherwise. Two tests work without credentials. Claude Code runs `UserPromptSubmit` hooks before it calls the API, so an invalid key still shows the hook's answer in the event stream. Two more send real prompts and check that the model receives the message in the run that produced it, once at `UserPromptSubmit` and once at `PostToolUse`. They run only when `ANTHROPIC_API_KEY` is set.
 
-The `claude` workflow installs Claude Code 2.1.308 and runs that command on every push and pull request. Add an `ANTHROPIC_API_KEY` repository secret to turn on the model tests. Pull requests from forks have no secret, so those tests skip there.
+The other loads the repository as a plugin with `--plugin-dir` and checks that the hook registered by `hooks/hooks.json` is the one that answers. The `claude` workflow installs Claude Code 2.1.308 and runs that command on every push and pull request. Add an `ANTHROPIC_API_KEY` repository secret to turn on the model tests. Pull requests from forks have no secret, so those tests skip there.
 
 ## Limitations
 
@@ -148,7 +163,7 @@ npm run check   # tsc --noEmit
 npm test        # node --test
 ```
 
-The suite covers the band arithmetic, the load, memory, swap and I/O readers, configuration precedence, the state file (persistence, corruption, session isolation, pruning, locking), and the hook handler driven with injected samplers, so nothing depends on the host machine. `test/wiring.test.ts` spawns `hook.ts` as Claude Code does and checks the JSON it prints. It also confirms the example settings wire exactly two events.
+The suite covers the band arithmetic, the load, memory, swap and I/O readers, configuration precedence, the state file (persistence, corruption, session isolation, pruning, locking), and the hook handler driven with injected samplers, so nothing depends on the host machine. `test/wiring.test.ts` spawns `hook.ts` as Claude Code does and checks the JSON it prints. It also confirms the example settings wire exactly two events. `test/plugin.test.ts` reads `.claude-plugin/plugin.json` and `hooks/hooks.json`, runs the command the plugin registers the way Claude Code runs it, and checks the entry point's own answer under a Node that cannot strip types.
 
 `src/signals.ts` holds the band machine and imports nothing from Claude Code. It takes a value, a threshold and the current band, and returns the next band. Every signal shares it.
 

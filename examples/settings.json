@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/claude-load-aware/hook.ts"
+            "command": "node /path/to/claude-load-aware/hooks/run.mjs"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/claude-load-aware/hook.ts"
+            "command": "node /path/to/claude-load-aware/hooks/run.mjs"
           }
         ]
       }
