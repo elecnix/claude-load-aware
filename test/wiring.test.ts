@@ -27,7 +27,7 @@ test("the example settings register exactly UserPromptSubmit and PostToolUse", a
 		for (const registration of registrations) {
 			for (const hook of registration.hooks) {
 				assert.equal(hook.type, "command");
-				assert.match(hook.command, /hook\.ts$/);
+				assert.match(hook.command, /hooks\/run\.mjs$/);
 			}
 		}
 	}

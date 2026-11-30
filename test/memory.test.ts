@@ -84,9 +84,16 @@ test("a real reading does not count reclaimable cache as used", async () => {
 	// The old formula was total - freemem. On a machine with a warm cache that
 	// reads far too high, which is the bug this guards.
 	const naive = totalmem() - freemem();
+	// The two figures come from separate readings of a moving machine: the
+	// kernel's MemAvailable was sampled before this test asked os.freemem(),
+	// and a page reclaimed in between can leave the naive figure a few
+	// megabytes lower. The bug being guarded is a difference of gigabytes, so
+	// a margin of 16 MiB, or one percent of RAM if that is larger, keeps the
+	// assertion meaningful without failing on the race.
+	const margin = Math.max(16 * 1024 * 1024, sample.totalBytes / 100);
 	assert.ok(
-		sample.usedBytes <= naive,
-		`used ${sample.usedBytes} must not exceed the naive total-freemem figure ${naive}`,
+		sample.usedBytes <= naive + margin,
+		`used ${sample.usedBytes} must not exceed the naive total-freemem figure ${naive} by more than ${margin}`,
 	);
 });
 

@@ -32,6 +32,7 @@ type StreamEvent = {
 	output?: string;
 	message?: { content?: Array<{ type: string; text?: string }> };
 	result?: string;
+	plugins?: Array<{ name: string; path: string; version?: string }>;
 };
 
 async function session(prompt: string, events: string[], apiKey: string, extraArgs: string[] = []): Promise<StreamEvent[]> {
@@ -69,6 +70,53 @@ async function session(prompt: string, events: string[], apiKey: string, extraAr
 	});
 }
 
+/**
+ * A session where the only plugin is this repository, loaded from disk with
+ * `--plugin-dir`. No settings file is read and the config directory is empty,
+ * so any hook that answers was registered by the plugin's hooks/hooks.json.
+ */
+async function pluginSession(prompt: string): Promise<StreamEvent[]> {
+	const dir = await mkdtemp(join(tmpdir(), "claude-load-aware-plugin-"));
+	const env = {
+		PATH: process.env.PATH ?? "",
+		HOME: dir,
+		CLAUDE_CONFIG_DIR: join(dir, "config"),
+		ANTHROPIC_API_KEY: "sk-ant-api03-invalid",
+		CLAUDE_LOAD_AWARE_CACHE_DIR: join(dir, "cache"),
+		CLAUDE_LOAD_AWARE_CONFIG: join(dir, "absent.json"),
+		// Any machine that has done work is above this threshold.
+		CLAUDE_LOAD_AWARE_LOAD_THRESHOLD: "0.000001",
+	};
+	const args = [
+		"-p",
+		prompt,
+		"--plugin-dir",
+		ROOT,
+		"--setting-sources",
+		"",
+		"--output-format",
+		"stream-json",
+		"--verbose",
+		"--include-hook-events",
+		"--no-session-persistence",
+	];
+
+	return new Promise((resolve, reject) => {
+		const child = spawn(CLAUDE!, args, { env, cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "";
+		child.stdout.on("data", (chunk) => (out += chunk));
+		child.on("error", reject);
+		child.on("close", () => {
+			resolve(
+				out
+					.split("\n")
+					.filter((line) => line.startsWith("{"))
+					.map((line) => JSON.parse(line) as StreamEvent),
+			);
+		});
+	});
+}
+
 function hookAnswer(events: StreamEvent[], hookEvent: string): { hookSpecificOutput: { hookEventName: string; additionalContext: string } } | undefined {
 	const response = events.find((e) => e.subtype === "hook_response" && e.hook_event === hookEvent);
 	const line = response?.output?.split("\n").find((l) => l.startsWith("{"));
@@ -84,6 +132,20 @@ test("Claude Code runs the UserPromptSubmit hook and accepts its answer", { skip
 	assert.deepEqual(Object.keys(answer), ["hookSpecificOutput"]);
 	const errors = events.filter((e) => e.subtype === "hook_response" && /invalid hook output|hook error/i.test(e.output ?? ""));
 	assert.deepEqual(errors, []);
+});
+
+test("Claude Code installs the repository as a plugin and runs the hook it registers", { skip: skipAll, timeout: 120_000 }, async () => {
+	const events = await pluginSession("hi");
+
+	const init = events.find((e) => e.type === "system" && e.subtype === "init");
+	const plugin = init?.plugins?.find((p) => p.name === "claude-load-aware");
+	assert.ok(plugin, "the session reports the plugin as loaded");
+	assert.equal(plugin.path, ROOT);
+
+	const answer = hookAnswer(events, "UserPromptSubmit");
+	assert.ok(answer, "the stream carries a hook_response for UserPromptSubmit");
+	assert.deepEqual(Object.keys(answer), ["hookSpecificOutput"]);
+	assert.match(answer.hookSpecificOutput.additionalContext, /^System resource update\. Measurements only\./);
 });
 
 test("the model receives a PostToolUse message in the run that produced it", { skip: skipModel, timeout: 240_000 }, async () => {
