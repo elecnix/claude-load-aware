@@ -16,11 +16,11 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SAMPLING_EVENTS } from "../src/hook.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const PLUGIN_ENTRY = 'node "${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"';
-const SAMPLING_EVENTS = ["UserPromptSubmit", "PostToolUse"];
 
 type Manifest = {
 	name: string;
@@ -100,8 +100,9 @@ test("the manifest leaves hooks/hooks.json to load on its own", async () => {
 
 test("hooks.json registers exactly the two sampling events", async () => {
 	const hooks = await readJson<HooksFile>("hooks/hooks.json");
-	assert.deepEqual(Object.keys(hooks.hooks).sort(), ["PostToolUse", "UserPromptSubmit"]);
-	assert.deepEqual(SAMPLING_EVENTS, ["UserPromptSubmit", "PostToolUse"]);
+	// The events the handler samples, not a copy of them: a registration that
+	// drifted from src/hook.ts would never fire.
+	assert.deepEqual(Object.keys(hooks.hooks).sort(), [...SAMPLING_EVENTS].sort());
 	for (const command of commandsOf(hooks, "hooks/hooks.json")) {
 		assert.equal(command.command, PLUGIN_ENTRY, command.event);
 		assert.equal(typeof command.timeout, "number", `${command.event} names an explicit timeout`);
@@ -134,7 +135,7 @@ test("Claude Code's command for the plugin answers a crossing the way hook.ts do
 	assert.equal(answer.hookSpecificOutput.hookEventName, "UserPromptSubmit");
 	assert.match(answer.hookSpecificOutput.additionalContext, /^System resource update\. Measurements only\./);
 
-	const direct = await run(`node ${join(ROOT, "hook.ts")}`, [], isolationEnv(await mkdtemp(join(tmpdir(), "claude-load-aware-direct-"))), event);
+	const direct = await run(`node "${join(ROOT, "hook.ts")}"`, [], isolationEnv(await mkdtemp(join(tmpdir(), "claude-load-aware-direct-"))), event);
 	assert.equal(direct.code, 0, direct.stderr);
 	// The figures are read twice and move between runs, so the shapes are
 	// compared with every number blanked out.
