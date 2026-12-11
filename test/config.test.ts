@@ -170,3 +170,44 @@ test("a malformed config file is reported and the defaults stay", async () => {
 	assert.equal(config.warnings.length, 1);
 	assert.equal(config.swapThreshold, 0.5);
 });
+
+test("the battery bands default to low at 30% and critical at 15%", async () => {
+	const config = await load({});
+	assert.equal(config.batteryLowPercent, 30);
+	assert.equal(config.batteryCriticalPercent, 15);
+	assert.equal(config.batteryLowPercentSource, "default");
+	assert.equal(config.batteryCriticalPercentSource, "default");
+	assert.equal(DEFAULTS.batteryLowPercent, 30);
+	assert.equal(DEFAULTS.batteryCriticalPercent, 15);
+});
+
+test("the battery thresholds resolve from the environment over the file", async () => {
+	const file = JSON.stringify({ batteryLowPercent: 40, batteryCriticalPercent: 20 });
+	const fromFile = await load({}, file);
+	assert.equal(fromFile.batteryLowPercent, 40);
+	assert.equal(fromFile.batteryCriticalPercent, 20);
+	assert.equal(fromFile.batteryLowPercentSource, "file");
+	const fromEnv = await load({ CLAUDE_LOAD_AWARE_BATTERY_LOW_THRESHOLD: "25", CLAUDE_LOAD_AWARE_BATTERY_CRITICAL_THRESHOLD: "10" }, file);
+	assert.equal(fromEnv.batteryLowPercent, 25);
+	assert.equal(fromEnv.batteryCriticalPercent, 10);
+	assert.equal(fromEnv.batteryCriticalPercentSource, "env");
+	assert.deepEqual(fromEnv.warnings, []);
+});
+
+test("a battery threshold outside (0, 100] warns and falls back to the default", async () => {
+	const config = await load({ CLAUDE_LOAD_AWARE_BATTERY_LOW_THRESHOLD: "0", CLAUDE_LOAD_AWARE_BATTERY_CRITICAL_THRESHOLD: "101" });
+	assert.equal(config.batteryLowPercent, 30);
+	assert.equal(config.batteryCriticalPercent, 15);
+	assert.equal(config.batteryLowPercentSource, "default");
+	assert.equal(config.warnings.length, 2);
+});
+
+test("a critical threshold at or above the low one warns and restores both defaults", async () => {
+	const config = await load({}, JSON.stringify({ batteryLowPercent: 20, batteryCriticalPercent: 20 }));
+	assert.equal(config.batteryLowPercent, 30);
+	assert.equal(config.batteryCriticalPercent, 15);
+	assert.equal(config.batteryLowPercentSource, "default");
+	assert.equal(config.batteryCriticalPercentSource, "default");
+	assert.equal(config.warnings.length, 1);
+	assert.match(config.warnings[0], /batteryCriticalPercent/);
+});

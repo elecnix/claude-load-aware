@@ -1,12 +1,12 @@
 # claude-load-aware
 
-Claude Code hooks that add machine load, memory use, swap use and disk I/O pressure to the current turn when any of them changes band.
+Claude Code hooks that add machine load, memory use, swap use, disk I/O pressure and the power source to the current turn when any of them changes band.
 
-The hook samples four numbers at two points and nowhere else: when a user prompt starts a turn (`UserPromptSubmit`) and after a tool call finishes while the turn is running (`PostToolUse`). The numbers are the 1-minute load average, the share of installed RAM in use, the share of swap in use, and the share of wall time the kernel records tasks waiting on disk I/O. When a value crosses a configured threshold, or falls back below it, the hook returns one message with the current figures as `hookSpecificOutput.additionalContext`. Claude Code adds that text to the model's context for the turn in progress.
+The hook samples five signals at two points and nowhere else: when a user prompt starts a turn (`UserPromptSubmit`) and after a tool call finishes while the turn is running (`PostToolUse`). The signals are the 1-minute load average, the share of installed RAM in use, the share of swap in use, the share of wall time the kernel records tasks waiting on disk I/O, and the power source with the battery's charge. When a value crosses a configured threshold, or falls back below it, the hook returns one message with the current figures as `hookSpecificOutput.additionalContext`. A switch between AC and battery counts as a crossing too. Claude Code adds that text to the model's context for the turn in progress.
 
 The measures show pressure rather than activity. Memory follows each platform's own accounting of memory in use, not a naive total minus free. Disk I/O pressure is the kernel's PSI stall accounting (`/proc/pressure/io`), the share of wall time tasks spent waiting on I/O, in place of a throughput, `%util` or `iowait` figure that can move without anything waiting.
 
-The hook samples all four signals together. A sample that crosses several thresholds produces one combined message, and a signal that did not cross appears in that message with its current band.
+The hook samples all five signals together. A sample that crosses several thresholds produces one combined message, and a signal that did not cross appears in that message with its current band.
 
 The hook runs only inside an event. Claude Code starts the hook as a new process for each event, and that process exits after answering. The next event leaves an already reported crossing out of its message.
 
@@ -29,7 +29,10 @@ Load average: 18.21 (1 min), 22.46 (5 min), 42.82 (15 min) on 16 logical CPUs. B
 Memory: 21.1 GiB of 31.3 GiB in use (68%), band normal.
 Swap: 13.9 GiB of 16.0 GiB in use (87%). Band normal -> high.
 I/O pressure: 10.2% of wall time with at least one task stalled on I/O, 1.3% of wall time with every task stalled on I/O, band normal.
+Power: battery, 42%, discharging. Source AC -> battery.
 ```
+
+The power line names the source, the charge and the charge state, which is `charging`, `charged`, `discharging`, `not charging` (the adapter holds the charge) or `unknown`. A crossing replaces the band with the change: `Source AC -> battery.` for a switch, `Band normal -> low.` for the battery band, or both. Without a crossing the line ends with the battery band, as in `Power: AC, 87%, charging, band normal.` A machine with no battery, such as a desktop or a VM, has no power line.
 
 ## Hook events
 
@@ -102,15 +105,17 @@ The plugin needs no settings file, but the same two hooks can be wired by hand. 
 
 ## Bands
 
-Each signal has three bands: `normal`, `elevated` and `high`. The thresholds are the signal's own threshold multiplied by 1.0 and 1.5, and each band releases at 10% below its entry point. That margin stops a value hovering at a boundary from producing a message at every sample.
+Load, memory, swap and I/O pressure each have three bands: `normal`, `elevated` and `high`. The thresholds are the signal's own threshold multiplied by 1.0 and 1.5. A value enters a band at its threshold and leaves it only once it falls 10% below that threshold, so with 18 CPUs the load enters `elevated` at 18 and leaves it below 16.2. That margin stops a value hovering at a boundary from producing a message at every sample. The `hysteresis` setting changes the margin for every band.
 
-An upward crossing moves straight to the band the sample justifies. Recovery is slower. A downward crossing steps down one band at a time, so a recovering machine reports `high`, then `elevated`, then `normal`, one message per step.
+The battery has three bands of its own, which run the other way: `normal` above 30%, `low` at 30% or below, and `critical` at 15% or below. The same margin applies upward, so `low` entered at 30% leaves above 33%. The power source has no band. The hook records the first source it reads in a session and reports each switch after that.
+
+A crossing into a noisier band moves straight to the band the sample justifies. Recovery is slower. A downward crossing steps down one band at a time, so a recovering machine reports `high`, then `elevated`, then `normal`, one message per step. A charging battery steps from `critical` to `low` to `normal` the same way.
 
 If a sensor stops answering, its band holds. Treating missing data as quiet would manufacture a recovery out of a dead reader. The hook writes one line to stderr the first time a sensor is unavailable in a session. That line goes to the hook log and never to the model.
 
 ## State between invocations
 
-Each hook event is a separate process, so the bands persist in a file per session. The file name is the SHA-256 of the session id from the hook input. The cache directory contains it, and it stores the four bands plus a flag per sensor. The hook writes it to a temporary file and renames it over the target, so a reader never sees a partial write. A missing, unreadable or malformed file starts every band at `normal`.
+Each hook event is a separate process, so the bands persist in a file per session. The file name is the SHA-256 of the session id from the hook input. The cache directory contains it, and it stores the four pressure bands, the battery band, the last power source and a flag per sensor. A file written before the power signal existed keeps its four bands and starts the power state fresh. The hook writes it to a temporary file and renames it over the target, so a reader never sees a partial write. A missing, unreadable or malformed file starts every band at `normal`.
 
 Parallel tool calls can fire several `PostToolUse` hooks at once. A lock file per session makes them take turns, so one crossing produces one message. A hook that cannot get the lock within two seconds adds nothing for that event. The first write of a new session removes state files older than seven days and keeps at most 200 files, oldest removed first.
 
@@ -126,13 +131,15 @@ Settings resolve in the order defaults, then config file, then environment. The 
 | Memory threshold, as a percent of RAM | `CLAUDE_LOAD_AWARE_MEMORY_THRESHOLD` | `memoryThresholdPercent` | `80` |
 | Swap threshold, as a percent of swap | `CLAUDE_LOAD_AWARE_SWAP_THRESHOLD` | `swapThresholdPercent` | `50` |
 | I/O pressure threshold, as a percent of wall time | `CLAUDE_LOAD_AWARE_IO_THRESHOLD` | `ioPressureThresholdPercent` | `20` |
-| Hysteresis as a fraction | `CLAUDE_LOAD_AWARE_HYSTERESIS` | `hysteresis` | `0.1` |
+| Battery `low` band, as a percent of charge | `CLAUDE_LOAD_AWARE_BATTERY_LOW_THRESHOLD` | `batteryLowPercent` | `30` |
+| Battery `critical` band, as a percent of charge | `CLAUDE_LOAD_AWARE_BATTERY_CRITICAL_THRESHOLD` | `batteryCriticalPercent` | `15` |
+| Release margin for every band, as a fraction of its threshold | `CLAUDE_LOAD_AWARE_HYSTERESIS` | `hysteresis` | `0.1` |
 | Master switch | `CLAUDE_LOAD_AWARE_ENABLED` | `enabled` | `true` |
 | Cache directory for session state | `CLAUDE_LOAD_AWARE_CACHE_DIR` | `cacheDir` | `$XDG_CACHE_HOME/claude-load-aware`, else `~/.cache/claude-load-aware` |
 | Config file path | `CLAUDE_LOAD_AWARE_CONFIG` | none | `~/.config/claude-load-aware/config.json` |
 | Debug logging to stderr | `CLAUDE_LOAD_AWARE_DEBUG=1` | none | unset |
 
-A load threshold equal to the CPU count means the machine has as many runnable threads as it has cores. A memory threshold of 80 means 80% of installed RAM is in use. A swap threshold of 50 means half of the configured swap is committed. An I/O threshold of 20 means tasks waited on I/O for 20% of wall time. A value outside its valid range produces a stderr warning and the default stays.
+A load threshold equal to the CPU count means the machine has as many runnable threads as it has cores. A memory threshold of 80 means 80% of installed RAM is in use. A swap threshold of 50 means half of the configured swap is committed. An I/O threshold of 20 means tasks waited on I/O for 20% of wall time. A battery `low` threshold of 30 engages that band at 30% charge or less, and the `critical` threshold must sit below it. A hysteresis of 0.1 releases each band 10% past its threshold. A value outside its valid range produces a stderr warning and the default stays. A battery pair whose `critical` value is not below its `low` value produces a warning, and both defaults apply.
 
 With `enabled` set to `false`, the hook exits before sampling and returns no context.
 
@@ -148,10 +155,11 @@ The other loads the repository as a plugin with `--plugin-dir` and checks that t
 - Memory figures follow each platform's own accounting of memory in use, because `os.freemem()` counts reclaimable page cache as in use and reports near-saturation on a machine with a warm cache. On macOS the reader parses `vm_stat` and adds anonymous, wired and compressed pages, which is the total Activity Monitor shows. On Linux it reads `/proc/meminfo` and subtracts `MemAvailable` from `MemTotal`. Everywhere else, and whenever either source fails, it falls back to `os.totalmem() - os.freemem()`.
 - Swap follows the platform too: `/proc/meminfo` on Linux and `sysctl vm.swapusage` on macOS. A machine with no swap reports `none configured` rather than a percentage of nothing.
 - Swap usage is a fill level and does not fall on its own. A machine that filled its swap once stays in its band while the pages stay there, whether or not it is paging now. The I/O pressure line is the moving figure beside it.
+- The power source and battery come from `pmset -g batt` on macOS and from `/sys/class/power_supply` on Linux, where an adapter's `online` file gives the source and each battery's `capacity` and `status` give the charge. Two batteries report their mean charge as one figure. A battery whose `scope` reads `Device` belongs to a peripheral such as a mouse, and the hook leaves it out. On other platforms, or when `pmset` fails, the hook reports power as unavailable once per session.
 - I/O pressure comes from PSI, which is Linux-only. On macOS and Windows the hook reports it as unavailable once per session rather than substituting `%util` or `iowait`. A Linux kernel built without PSI has no `/proc/pressure/io` and reports the same way.
 - Load average counts runnable and uninterruptible threads, so heavy disk I/O raises it even when the CPUs are idle. On Windows `os.loadavg()` returns zeros, so the reader reports load as unavailable.
-- A value oscillating across a band boundary produces one message per crossing. Raise `hysteresis` to reduce the rate.
-- A sample at `PostToolUse` costs one process start plus the sensor reads. On macOS the memory, swap and load readers can each start a short child process.
+- A value that swings further than the margin across a band boundary produces one message per crossing. The 1-minute load average can move by more than 10% within a minute, so raise `hysteresis` to widen the margin.
+- A sample at `PostToolUse` costs one process start plus the sensor reads. On macOS the memory, swap, load and power readers can each start a short child process.
 - The hook sees only turns that run tools to completion. A turn with no tool call gets a sample at its prompt and none after.
 - Claude Code decides what happens to `additionalContext` in later versions. This repository pins 2.1.308 for every behavioural claim above.
 
@@ -163,7 +171,7 @@ npm run check   # tsc --noEmit
 npm test        # node --test
 ```
 
-The suite covers the band arithmetic, the load, memory, swap and I/O readers, configuration precedence, the state file (persistence, corruption, session isolation, pruning, locking), and the hook handler driven with injected samplers, so nothing depends on the host machine. `test/wiring.test.ts` spawns `hook.ts` as Claude Code does and checks the JSON it prints. It also confirms the example settings wire exactly two events. `test/plugin.test.ts` reads `.claude-plugin/plugin.json` and `hooks/hooks.json`, runs the command the plugin registers the way Claude Code runs it, and checks the entry point's own answer under a Node that cannot strip types.
+The suite covers the band arithmetic, the load, memory, swap, I/O and power readers, configuration precedence, the state file (persistence, corruption, session isolation, pruning, locking), and the hook handler driven with injected samplers, so nothing depends on the host machine. The power reader runs against recorded `pmset` output and fake `/sys/class/power_supply` trees in `test/fixtures`. `test/wiring.test.ts` spawns `hook.ts` as Claude Code does and checks the JSON it prints. It also confirms the example settings wire exactly two events. `test/plugin.test.ts` reads `.claude-plugin/plugin.json` and `hooks/hooks.json`, runs the command the plugin registers the way Claude Code runs it, and checks the entry point's own answer under a Node that cannot strip types.
 
 `src/signals.ts` holds the band machine and imports nothing from Claude Code. It takes a value, a threshold and the current band, and returns the next band. Every signal shares it.
 

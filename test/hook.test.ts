@@ -19,6 +19,7 @@ import type { LoadSample } from "../src/load.ts";
 import type { MemorySample } from "../src/memory.ts";
 import type { SwapSample } from "../src/swap.ts";
 import type { IoPressureSample } from "../src/io.ts";
+import type { PowerSample, BatteryReading } from "../src/power.ts";
 import type { LoadAwareConfig } from "../src/config.ts";
 
 const GIB = 1024 ** 3;
@@ -41,6 +42,10 @@ function ioSample(some10: number): IoPressureSample {
 	return { available: true, some10, full10: some10 / 4, source: "/proc/pressure/io" };
 }
 const deadLoad = (): LoadSample => ({ available: false, load1: 0, load5: 0, load15: 0, source: "unavailable", detail: "test: no sensor" });
+function powerSample(battery: BatteryReading | null): PowerSample {
+	return { available: true, battery: battery ? { ...battery } : null, reader: "/sys/class/power_supply" };
+}
+const deadPower = (): PowerSample => ({ available: false, battery: null, reader: "unavailable", detail: "test: no sensor" });
 const deadIo = (): IoPressureSample => ({ available: false, some10: 0, full10: null, source: "unavailable", detail: "test: no sensor" });
 
 function testConfig(cacheDir: string, overrides: Partial<LoadAwareConfig> = {}): LoadAwareConfig {
@@ -55,6 +60,10 @@ function testConfig(cacheDir: string, overrides: Partial<LoadAwareConfig> = {}):
 		memoryThresholdSource: "default",
 		swapThresholdSource: "default",
 		ioThresholdSource: "default",
+		batteryLowPercent: 30,
+		batteryCriticalPercent: 15,
+		batteryLowPercentSource: "default",
+		batteryCriticalPercentSource: "default",
 		warnings: [],
 		elevatedMultiplier: 1,
 		highMultiplier: 1.5,
@@ -65,8 +74,8 @@ function testConfig(cacheDir: string, overrides: Partial<LoadAwareConfig> = {}):
 
 async function makeHarness(overrides: Partial<LoadAwareConfig> = {}) {
 	const cacheDir = await mkdtemp(join(tmpdir(), "claude-load-aware-hook-"));
-	const box = { load1: 0.5, loadAvailable: true, memory: 0.3, swap: 0.1, swapTotal: 8 * GIB, io: 0.05, ioAvailable: true };
-	const calls = { load: 0, memory: 0, swap: 0, io: 0 };
+	const box = { load1: 0.5, loadAvailable: true, memory: 0.3, swap: 0.1, swapTotal: 8 * GIB, io: 0.05, ioAvailable: true, battery: null as BatteryReading | null, powerAvailable: true };
+	const calls = { load: 0, memory: 0, swap: 0, io: 0, power: 0 };
 	const deps: HookDeps = {
 		readLoadImpl: async () => {
 			calls.load++;
@@ -83,6 +92,10 @@ async function makeHarness(overrides: Partial<LoadAwareConfig> = {}) {
 		readIoPressureImpl: async () => {
 			calls.io++;
 			return box.ioAvailable ? ioSample(box.io) : deadIo();
+		},
+		readPowerImpl: async () => {
+			calls.power++;
+			return box.powerAvailable ? powerSample(box.battery) : deadPower();
 		},
 		loadConfigImpl: async () => testConfig(cacheDir, overrides),
 		cpuCountImpl: () => 8,
@@ -268,7 +281,7 @@ test("every event except the two sampling ones is ignored without sampling", asy
 	for (const event of ["Stop", "SubagentStop", "PreToolUse", "PostToolUseFailure", "PostToolBatch", "SessionStart", "Notification", "PreCompact", "SessionEnd"]) {
 		assert.equal(await h.send(event), undefined, event);
 	}
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
 });
 
 test("a malformed or session-less input is ignored without sampling", async () => {
@@ -276,7 +289,7 @@ test("a malformed or session-less input is ignored without sampling", async () =
 	for (const bad of [null, "x", 42, {}, { hook_event_name: "PostToolUse" }, { hook_event_name: "PostToolUse", session_id: "" }, { session_id: "s" }]) {
 		assert.equal(await handleHook(bad, h.deps), undefined);
 	}
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
 });
 
 test("a disabled hook samples nothing and adds nothing", async () => {
@@ -284,7 +297,7 @@ test("a disabled hook samples nothing and adds nothing", async () => {
 	h.box.load1 = 50;
 	assert.equal(await h.prompt(), undefined);
 	assert.equal(await h.afterTool(), undefined);
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
 });
 
 test("an unreachable threshold keeps the hook quiet", async () => {
@@ -298,7 +311,7 @@ test("each sampling event takes exactly one sample of each sensor", async () => 
 	const h = await makeHarness();
 	await h.prompt();
 	await h.afterTool();
-	assert.deepEqual(h.calls, { load: 2, memory: 2, swap: 2, io: 2 });
+	assert.deepEqual(h.calls, { load: 2, memory: 2, swap: 2, io: 2, power: 2 });
 });
 
 test("a message never tells the model what to do", async () => {
@@ -332,5 +345,125 @@ test("a handler failure adds nothing and never throws", async () => {
 		assert.equal(output, undefined);
 	} finally {
 		console.error = original;
+	}
+});
+
+test("a machine with no battery leaves the power line out", async () => {
+	const h = await makeHarness();
+	h.box.load1 = 5;
+	assert.doesNotMatch(text(await h.prompt())!, /Power/);
+});
+
+test("the power line carries its current state in every combined message", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "ac", percent: 87, status: "charging" };
+	h.box.load1 = 5;
+	assert.match(text(await h.prompt())!, /^Power: AC, 87%, charging, band normal\.$/m);
+});
+
+test("a switch from AC to battery is a crossing, reported once", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "ac", percent: 42, status: "charging" };
+	assert.equal(await h.prompt(), undefined, "the first reading of the source is not a switch");
+	h.box.battery = { source: "battery", percent: 42, status: "discharging" };
+	const body = text(await h.afterTool())!;
+	assert.match(body, /^System resource update\. Measurements only\./);
+	assert.match(body, /^Power: battery, 42%, discharging\. Source AC -> battery\.$/m);
+	assert.equal(await h.afterTool(), undefined, "the stored source keeps the switch from repeating");
+	h.box.battery = { source: "ac", percent: 43, status: "charging" };
+	assert.match(text(await h.afterTool())!, /^Power: AC, 43%, charging\. Source battery -> AC\.$/m);
+});
+
+test("a session that starts on battery reports no switch", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "battery", percent: 80, status: "discharging" };
+	assert.equal(await h.prompt(), undefined);
+});
+
+test("a falling battery crosses into low, then critical, once each", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "battery", percent: 31, status: "discharging" };
+	assert.equal(await h.prompt(), undefined);
+	h.box.battery.percent = 30;
+	assert.match(text(await h.afterTool())!, /^Power: battery, 30%, discharging\. Band normal -> low\.$/m);
+	h.box.battery.percent = 20;
+	assert.equal(await h.afterTool(), undefined);
+	h.box.battery.percent = 15;
+	assert.match(text(await h.afterTool())!, /^Power: battery, 15%, discharging\. Band low -> critical\.$/m);
+	h.box.battery.percent = 14;
+	assert.equal(await h.afterTool(), undefined);
+});
+
+test("plugging in on a critical battery reports the switch and, as it charges, each band released", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "battery", percent: 10, status: "discharging" };
+	assert.match(text(await h.prompt())!, /Band normal -> critical\./);
+	h.box.battery = { source: "ac", percent: 10, status: "charging" };
+	assert.match(text(await h.afterTool())!, /^Power: AC, 10%, charging\. Source battery -> AC\.$/m);
+	h.box.battery.percent = 17;
+	assert.match(text(await h.afterTool())!, /Band critical -> low\./);
+	h.box.battery.percent = 34;
+	assert.match(text(await h.afterTool())!, /Band low -> normal\./);
+});
+
+test("a switch and a band crossing in one sample share one power line", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "ac", percent: 25, status: "not charging" };
+	assert.match(text(await h.prompt())!, /Band normal -> low\./);
+	h.box.battery = { source: "battery", percent: 12, status: "discharging" };
+	const body = text(await h.afterTool())!;
+	assert.equal(body.match(/^Power:/gm)?.length, 1);
+	assert.match(body, /^Power: battery, 12%, discharging\. Source AC -> battery\. Band low -> critical\.$/m);
+});
+
+test("custom battery thresholds move the crossings", async () => {
+	const h = await makeHarness({ batteryLowPercent: 50, batteryCriticalPercent: 25 });
+	h.box.battery = { source: "battery", percent: 50, status: "discharging" };
+	assert.match(text(await h.prompt())!, /Band normal -> low\./);
+	h.box.battery.percent = 25;
+	assert.match(text(await h.afterTool())!, /Band low -> critical\./);
+});
+
+test("a dead power sensor holds its state and is reported on stderr once per session", async () => {
+	const h = await makeHarness();
+	h.box.battery = { source: "battery", percent: 20, status: "discharging" };
+	assert.match(text(await h.prompt())!, /Band normal -> low/);
+	h.box.powerAvailable = false;
+	const written: string[] = [];
+	const original = console.error;
+	console.error = (...args: unknown[]) => void written.push(args.join(" "));
+	try {
+		assert.equal(await h.afterTool(), undefined, "a dead reader is not a recovery");
+		h.box.load1 = 5;
+		assert.doesNotMatch(text(await h.afterTool())!, /Power/);
+	} finally {
+		console.error = original;
+	}
+	assert.equal(written.filter((line) => line.includes("power unavailable")).length, 1);
+	h.box.powerAvailable = true;
+	h.box.battery = { source: "ac", percent: 20, status: "charging" };
+	assert.match(text(await h.afterTool())!, /Source battery -> AC\./);
+});
+
+test("a power message never tells the model what to do", async () => {
+	const h = await makeHarness();
+	const texts: string[] = [];
+	for (const battery of [
+		{ source: "ac", percent: 90, status: "charging" },
+		{ source: "battery", percent: 90, status: "discharging" },
+		{ source: "battery", percent: 29, status: "discharging" },
+		{ source: "battery", percent: 5, status: "discharging" },
+		{ source: "ac", percent: 5, status: "charging" },
+		{ source: "ac", percent: 100, status: "charged" },
+		{ source: "ac", percent: 100, status: "charged" },
+	] as BatteryReading[]) {
+		h.box.battery = battery;
+		const output = await h.afterTool();
+		if (output) texts.push(text(output)!);
+	}
+	assert.ok(texts.length >= 4, `expected several messages, got ${texts.length}`);
+	for (const body of texts) {
+		const offending = body.match(DIRECTIVE_PATTERN);
+		assert.equal(offending, null, `message addresses the model with "${offending?.[0]}":\n${body}`);
 	}
 });

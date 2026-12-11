@@ -19,23 +19,38 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { BANDS, SIGNALS, type Band, type Signal } from "./signals.ts";
+import { BATTERY_BANDS, type BatteryBand, type PowerSource } from "./power.ts";
 
 const STATE_VERSION = 1;
 
 export type SessionState = {
 	version: typeof STATE_VERSION;
 	bands: Record<Signal, Band>;
+	/**
+	 * The battery band, and the power source last read. The source starts
+	 * unknown, so the first reading of a session records it without reporting
+	 * a switch. A file written before the power signal has no such field and
+	 * reads as the starting value.
+	 */
+	power: { band: BatteryBand; source: PowerSource | null };
 	/** One-shot guards so a broken sensor is reported once per session, not per event. */
-	unavailableNotified: Record<Signal, boolean>;
+	unavailableNotified: Record<Sensor, boolean>;
 	updatedAt: number;
 };
 
-function perSignal<T>(value: T): Record<Signal, T> {
-	return { load: value, memory: value, swap: value, io: value };
-}
+/** Every reader that can fail: the four band signals and the power reader. */
+export type Sensor = Signal | "power";
+
+const SENSORS: readonly Sensor[] = [...SIGNALS, "power"];
 
 export function freshState(now: number): SessionState {
-	return { version: STATE_VERSION, bands: perSignal<Band>("normal"), unavailableNotified: perSignal(false), updatedAt: now };
+	return {
+		version: STATE_VERSION,
+		bands: { load: "normal", memory: "normal", swap: "normal", io: "normal" },
+		power: { band: "normal", source: null },
+		unavailableNotified: { load: false, memory: false, swap: false, io: false, power: false },
+		updatedAt: now,
+	};
 }
 
 export function statePath(dir: string, sessionId: string): string {
@@ -67,7 +82,16 @@ function parseState(raw: string, now: number): SessionState | null {
 	}
 	const notified = record.unavailableNotified as Record<string, unknown> | null | undefined;
 	if (notified && typeof notified === "object") {
-		for (const signal of SIGNALS) state.unavailableNotified[signal] = notified[signal] === true;
+		for (const sensor of SENSORS) state.unavailableNotified[sensor] = notified[sensor] === true;
+	}
+	// Each power field is kept only when it is a value this version writes, so
+	// a bad field resets the power state and leaves the four bands alone.
+	const power = record.power as Record<string, unknown> | null | undefined;
+	if (power && typeof power === "object") {
+		if (typeof power.band === "string" && (BATTERY_BANDS as readonly string[]).includes(power.band)) {
+			state.power.band = power.band as BatteryBand;
+		}
+		if (power.source === "ac" || power.source === "battery") state.power.source = power.source;
 	}
 	return state;
 }

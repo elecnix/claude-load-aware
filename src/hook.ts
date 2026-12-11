@@ -23,10 +23,11 @@ import { readLoad, type LoadSample } from "./load.ts";
 import { readMemory, type MemorySample } from "./memory.ts";
 import { readSwap, type SwapSample } from "./swap.ts";
 import { readIoPressure, type IoPressureSample } from "./io.ts";
+import { readPower, nextBatteryBand, type PowerSample } from "./power.ts";
 import { formatCombinedReport, type Change } from "./report.ts";
 import { nextBand, isCrossing, SIGNALS, type Signal } from "./signals.ts";
 import { loadConfig, cpuCount, type LoadAwareConfig } from "./config.ts";
-import { readState, writeState, pruneState, statePath, withSessionLock } from "./state.ts";
+import { readState, writeState, pruneState, statePath, withSessionLock, type Sensor, type SessionState } from "./state.ts";
 import { access } from "node:fs/promises";
 
 /** The only events that sample. Anything else is ignored without a read. */
@@ -46,6 +47,7 @@ export type HookDeps = {
 	readMemoryImpl?: () => Promise<MemorySample>;
 	readSwapImpl?: () => Promise<SwapSample>;
 	readIoPressureImpl?: () => Promise<IoPressureSample>;
+	readPowerImpl?: () => Promise<PowerSample>;
 	loadConfigImpl?: typeof loadConfig;
 	cpuCountImpl?: () => number;
 	now?: () => number;
@@ -59,12 +61,50 @@ function isSamplingEvent(value: unknown): value is SamplingEvent {
 	return typeof value === "string" && (SAMPLING_EVENTS as readonly string[]).includes(value);
 }
 
-const UNAVAILABLE_LABEL: Record<Signal, string> = {
+const UNAVAILABLE_LABEL: Record<Sensor, string> = {
 	load: "load average",
 	memory: "memory",
 	swap: "swap",
 	io: "I/O pressure",
+	power: "power",
 };
+
+/** Report a broken sensor on stderr once per session. */
+function noteUnavailable(state: SessionState, sensor: Sensor, sample: { available: boolean; detail?: string }): void {
+	if (sample.available || state.unavailableNotified[sensor]) return;
+	state.unavailableNotified[sensor] = true;
+	console.error(`[claude-load-aware] ${UNAVAILABLE_LABEL[sensor]} unavailable: ${sample.detail}`);
+}
+
+/**
+ * The power source and battery crossings for one sample. The first reading of
+ * a session records the source without reporting a switch, because there is
+ * nothing yet to switch from. A machine with no battery, or a power reader
+ * that failed, changes nothing.
+ */
+function powerChanges(power: PowerSample, state: SessionState, config: LoadAwareConfig): Change[] {
+	if (!power.available || !power.battery) return [];
+	const changes: Change[] = [];
+	const { source, percent } = power.battery;
+	const previousSource = state.power.source;
+	if (previousSource !== null && previousSource !== source) {
+		changes.push({ signal: "powerSource", previous: previousSource, next: source });
+	}
+	state.power.source = source;
+
+	const previousBand = state.power.band;
+	const nextBattery = nextBatteryBand(
+		previousBand,
+		percent,
+		{ lowPercent: config.batteryLowPercent, criticalPercent: config.batteryCriticalPercent },
+		config.hysteresis,
+	);
+	if (nextBattery !== previousBand) {
+		changes.push({ signal: "battery", previous: previousBand, next: nextBattery });
+		state.power.band = nextBattery;
+	}
+	return changes;
+}
 
 async function sampleAndReport(
 	sessionId: string,
@@ -75,24 +115,20 @@ async function sampleAndReport(
 	const existed = await access(statePath(config.cacheDir, sessionId)).then(() => true, () => false);
 	const state = await readState(config.cacheDir, sessionId, now);
 
-	const [load, memory, swap, io] = await Promise.all([
+	const [load, memory, swap, io, power] = await Promise.all([
 		deps.readLoadImpl(),
 		deps.readMemoryImpl(),
 		deps.readSwapImpl(),
 		deps.readIoPressureImpl(),
+		deps.readPowerImpl(),
 	]);
 	const samples = { load, memory, swap, io };
 
 	// A broken sensor is reported on stderr once per session, and its band
-	// holds until the sensor returns. A machine with no swap is not broken:
-	// the reader reports the absence as a reading.
-	for (const signal of SIGNALS) {
-		const sample = samples[signal];
-		if (!sample.available && !state.unavailableNotified[signal]) {
-			state.unavailableNotified[signal] = true;
-			console.error(`[claude-load-aware] ${UNAVAILABLE_LABEL[signal]} unavailable: ${sample.detail}`);
-		}
-	}
+	// holds until the sensor returns. A machine with no swap or no battery is
+	// not broken: the reader reports the absence as a reading.
+	for (const signal of SIGNALS) noteUnavailable(state, signal, samples[signal]);
+	noteUnavailable(state, "power", power);
 
 	const values: Array<[Signal, number | null, number]> = [
 		["load", load.available ? load.load1 : null, config.loadThreshold],
@@ -111,6 +147,7 @@ async function sampleAndReport(
 			state.bands[signal] = next;
 		}
 	}
+	changes.push(...powerChanges(power, state, config));
 
 	state.updatedAt = now;
 	await writeState(config.cacheDir, sessionId, state);
@@ -122,7 +159,16 @@ async function sampleAndReport(
 	if (debugEnabled()) {
 		for (const change of changes) console.error(`[claude-load-aware] ${change.signal} ${change.previous} -> ${change.next}`);
 	}
-	return formatCombinedReport(changes, { load, memory, swap, io, bands: state.bands, cpus: deps.cpuCountImpl() });
+	return formatCombinedReport(changes, {
+		load,
+		memory,
+		swap,
+		io,
+		power,
+		bands: state.bands,
+		batteryBand: state.power.band,
+		cpus: deps.cpuCountImpl(),
+	});
 }
 
 /**
@@ -141,6 +187,7 @@ export async function handleHook(input: unknown, deps: HookDeps = {}): Promise<H
 		readMemoryImpl: deps.readMemoryImpl ?? readMemory,
 		readSwapImpl: deps.readSwapImpl ?? readSwap,
 		readIoPressureImpl: deps.readIoPressureImpl ?? readIoPressure,
+		readPowerImpl: deps.readPowerImpl ?? readPower,
 		loadConfigImpl: deps.loadConfigImpl ?? loadConfig,
 		cpuCountImpl: deps.cpuCountImpl ?? cpuCount,
 		now: deps.now ?? Date.now,

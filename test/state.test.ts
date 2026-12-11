@@ -151,3 +151,41 @@ test("a lock that stays held makes the caller give up with no result", async () 
 	assert.ok((await stat(lock)).isFile(), "a live holder's lock is left alone");
 	assert.equal((await readFile(lock, "utf8")).length, 0);
 });
+
+test("a missing file starts with no known power source and the battery band at normal", async () => {
+	const dir = await scratch();
+	const state = await readState(dir, "session-a", 1000);
+	assert.deepEqual(state.power, { band: "normal", source: null });
+	assert.equal(state.unavailableNotified.power, false);
+});
+
+test("the power source, the battery band and the power sensor flag read back unchanged", async () => {
+	const dir = await scratch();
+	const state = freshState(1000);
+	state.power = { band: "critical", source: "battery" };
+	state.unavailableNotified.power = true;
+	await writeState(dir, "session-a", state);
+	const back = await readState(dir, "session-a", 2000);
+	assert.deepEqual(back.power, { band: "critical", source: "battery" });
+	assert.equal(back.unavailableNotified.power, true);
+});
+
+test("a file written before the power signal keeps its four bands", async () => {
+	const dir = await scratch();
+	await writeFile(
+		statePath(dir, "session-a"),
+		JSON.stringify({ version: 1, bands: { load: "high", memory: "normal", swap: "elevated", io: "normal" }, unavailableNotified: {}, updatedAt: 5 }),
+	);
+	const state = await readState(dir, "session-a", 2000);
+	assert.deepEqual(state.bands, { load: "high", memory: "normal", swap: "elevated", io: "normal" });
+	assert.deepEqual(state.power, { band: "normal", source: null });
+});
+
+test("an unknown power source or battery band is dropped, not trusted", async () => {
+	const dir = await scratch();
+	await writeFile(
+		statePath(dir, "session-a"),
+		JSON.stringify({ version: 1, bands: { load: "normal", memory: "normal", swap: "normal", io: "normal" }, power: { band: "empty", source: "solar" } }),
+	);
+	assert.deepEqual((await readState(dir, "session-a", 2000)).power, { band: "normal", source: null });
+});
