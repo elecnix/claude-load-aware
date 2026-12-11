@@ -467,3 +467,54 @@ test("a power message never tells the model what to do", async () => {
 		assert.equal(offending, null, `message addresses the model with "${offending?.[0]}":\n${body}`);
 	}
 });
+
+/**
+ * Feed one value per event and count the messages that name a crossing of
+ * `pattern`. The wobble tests below run a series that crosses a threshold
+ * back and forth while staying inside the release margin.
+ */
+async function crossingsFor(
+	overrides: Partial<LoadAwareConfig>,
+	apply: (box: Awaited<ReturnType<typeof makeHarness>>["box"], value: number) => void,
+	series: number[],
+	pattern: RegExp,
+): Promise<number> {
+	const h = await makeHarness(overrides);
+	let count = 0;
+	for (const value of series) {
+		apply(h.box, value);
+		const body = text(await h.afterTool());
+		if (body && pattern.test(body)) count++;
+	}
+	return count;
+}
+
+// Each series crosses the entry point, then wobbles above the exit point,
+// which sits 10% below the entry point by default (10% above it for battery).
+const WOBBLES: Array<{ name: string; apply: (box: Awaited<ReturnType<typeof makeHarness>>["box"], value: number) => void; series: number[]; pattern: RegExp }> = [
+	// 18 CPUs: elevated enters at 18 and releases below 16.2.
+	{ name: "load", apply: (box, v) => void (box.load1 = v), series: [17, 18.5, 17.5, 19, 16.5, 18.2, 17], pattern: /Load average:.*Band/ },
+	// 80%: elevated enters at 0.80 and releases below 0.72.
+	{ name: "memory", apply: (box, v) => void (box.memory = v), series: [0.78, 0.81, 0.77, 0.83, 0.73, 0.8, 0.75], pattern: /Memory:.*Band/ },
+	// 50%: elevated enters at 0.50 and releases below 0.45.
+	{ name: "swap", apply: (box, v) => void (box.swap = v), series: [0.48, 0.52, 0.47, 0.51, 0.46, 0.5], pattern: /Swap:.*Band/ },
+	// 20%: elevated enters at 0.20 and releases below 0.18.
+	{ name: "I/O", apply: (box, v) => void (box.io = v), series: [0.19, 0.21, 0.185, 0.2, 0.19, 0.22], pattern: /I\/O pressure:.*Band/ },
+	// 30%: low enters at 30 and releases above 33.
+	{
+		name: "battery",
+		apply: (box, v) => void (box.battery = { source: "battery", percent: v, status: "discharging" }),
+		series: [31, 30, 32, 29, 33, 30, 31],
+		pattern: /Power:.*Band/,
+	},
+];
+
+for (const { name, apply, series, pattern } of WOBBLES) {
+	test(`${name} wobbling across its threshold inside the margin reports one crossing`, async () => {
+		const overrides = { loadThreshold: 18 };
+		assert.equal(await crossingsFor(overrides, apply, series, pattern), 1);
+		// The same series with no margin reports every pass across the threshold,
+		// so the count above comes from the margin and not from the series.
+		assert.ok((await crossingsFor({ ...overrides, hysteresis: 0 }, apply, series, pattern)) > 2);
+	});
+}
