@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Claude Code hooks that add machine load, memory, swap and disk I/O pressure to the current turn when any of them changes band",
+  "description": "Claude Code hooks that add machine load, memory, swap, disk I/O pressure and the power source to the current turn when any of them changes band",
   "keywords": [
     "claude-code",
     "hooks",
@@ -13,6 +13,7 @@
     "swap",
     "psi",
     "io-pressure",
+    "battery",
     "monitoring"
   ],
   "repository": {
@@ -25,7 +26,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test:claude": "node --test test/claude.test.ts",
-    "test": "node --test test/signals.test.ts test/load.test.ts test/memory.test.ts test/swap.test.ts test/io.test.ts test/config.test.ts test/state.test.ts test/hook.test.ts test/wiring.test.ts test/plugin.test.ts"
+    "test": "node --test test/signals.test.ts test/load.test.ts test/memory.test.ts test/swap.test.ts test/io.test.ts test/power.test.ts test/config.test.ts test/state.test.ts test/hook.test.ts test/wiring.test.ts test/plugin.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

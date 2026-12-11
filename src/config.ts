@@ -26,12 +26,18 @@ export type LoadAwareConfig = BandConfig & {
 	swapThreshold: number;
 	/** Fraction of wall time stalled on I/O at which the `elevated` band engages, 0-1. */
 	ioThreshold: number;
+	/** Battery charge in percent at or below which the `low` band engages. */
+	batteryLowPercent: number;
+	/** Battery charge in percent at or below which the `critical` band engages. */
+	batteryCriticalPercent: number;
 	/** Master switch. When false the hook exits before sampling and adds no context. */
 	enabled: boolean;
 	loadThresholdSource: ThresholdSource;
 	memoryThresholdSource: ThresholdSource;
 	swapThresholdSource: ThresholdSource;
 	ioThresholdSource: ThresholdSource;
+	batteryLowPercentSource: ThresholdSource;
+	batteryCriticalPercentSource: ThresholdSource;
 	/** Directory that holds per-session band state between hook invocations. */
 	cacheDir: string;
 	/** Non-fatal problems found while loading config. */
@@ -68,6 +74,10 @@ export const DEFAULTS = {
 	swapThresholdPercent: 50,
 	/** 20% of wall time with at least one task stalled on I/O. */
 	ioPressureThresholdPercent: 20,
+	/** Battery charge at or below which the `low` band engages. */
+	batteryLowPercent: 30,
+	/** Battery charge at or below which the `critical` band engages. */
+	batteryCriticalPercent: 15,
 	enabled: true,
 } as const;
 
@@ -143,20 +153,27 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<LoadA
 	// "default" too: the number in use came from the default, and saying the
 	// env var or the file supplied it would misreport where the threshold came
 	// from.
-	const fractionThreshold = (
+	const percentThreshold = (
 		envValue: string | undefined,
 		fileKey: string,
 		defaultPercent: number,
-		label: string,
-	): { value: number; source: ThresholdSource } => {
+	): { percent: number; source: ThresholdSource } => {
 		const envNumber = numberFrom(envValue);
 		const fileNumberValue = fileNumber(fileKey);
 		const percent = envNumber ?? fileNumberValue ?? defaultPercent;
 		const source: ThresholdSource = envNumber !== undefined ? "env" : fileNumberValue !== undefined ? "file" : "default";
 		if (percent <= 0 || percent > 100) {
-			warnings.push(`${label} ${percent} outside (0, 100]; using default ${defaultPercent}`);
-			return { value: defaultPercent / 100, source: "default" };
+			warnings.push(`${fileKey} ${percent} outside (0, 100]; using default ${defaultPercent}`);
+			return { percent: defaultPercent, source: "default" };
 		}
+		return { percent, source };
+	};
+	const fractionThreshold = (
+		envValue: string | undefined,
+		fileKey: string,
+		defaultPercent: number,
+	): { value: number; source: ThresholdSource } => {
+		const { percent, source } = percentThreshold(envValue, fileKey, defaultPercent);
 		return { value: percent / 100, source };
 	};
 
@@ -164,7 +181,6 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<LoadA
 		env.CLAUDE_LOAD_AWARE_MEMORY_THRESHOLD,
 		"memoryThresholdPercent",
 		DEFAULTS.memoryThresholdPercent,
-		"memoryThresholdPercent",
 	);
 
 	const hysteresis = numberFrom(env.CLAUDE_LOAD_AWARE_HYSTERESIS) ?? fileNumber("hysteresis");
@@ -186,14 +202,31 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<LoadA
 		env.CLAUDE_LOAD_AWARE_SWAP_THRESHOLD,
 		"swapThresholdPercent",
 		DEFAULTS.swapThresholdPercent,
-		"swapThresholdPercent",
 	);
 	const io = fractionThreshold(
 		env.CLAUDE_LOAD_AWARE_IO_THRESHOLD,
 		"ioPressureThresholdPercent",
 		DEFAULTS.ioPressureThresholdPercent,
-		"ioPressureThresholdPercent",
 	);
+
+	// Battery thresholds stay in percent, the unit the battery reports. The
+	// critical band must engage below the low one; a pair that breaks that
+	// order is reported and both defaults replace it, because either value
+	// alone could be the mistake.
+	let batteryLow = percentThreshold(env.CLAUDE_LOAD_AWARE_BATTERY_LOW_THRESHOLD, "batteryLowPercent", DEFAULTS.batteryLowPercent);
+	let batteryCritical = percentThreshold(
+		env.CLAUDE_LOAD_AWARE_BATTERY_CRITICAL_THRESHOLD,
+		"batteryCriticalPercent",
+		DEFAULTS.batteryCriticalPercent,
+	);
+	if (batteryCritical.percent >= batteryLow.percent) {
+		warnings.push(
+			`batteryCriticalPercent ${batteryCritical.percent} is not below batteryLowPercent ${batteryLow.percent}; ` +
+				`using defaults ${DEFAULTS.batteryLowPercent} and ${DEFAULTS.batteryCriticalPercent}`,
+		);
+		batteryLow = { percent: DEFAULTS.batteryLowPercent, source: "default" };
+		batteryCritical = { percent: DEFAULTS.batteryCriticalPercent, source: "default" };
+	}
 
 	return {
 		loadThreshold: loadRejected ? DEFAULTS.loadThreshold : loadThreshold,
@@ -204,6 +237,10 @@ export async function loadConfig(options: LoadConfigOptions = {}): Promise<LoadA
 		swapThresholdSource: swap.source,
 		ioThreshold: io.value,
 		ioThresholdSource: io.source,
+		batteryLowPercent: batteryLow.percent,
+		batteryLowPercentSource: batteryLow.source,
+		batteryCriticalPercent: batteryCritical.percent,
+		batteryCriticalPercentSource: batteryCritical.source,
 		enabled,
 		cacheDir,
 		warnings,
