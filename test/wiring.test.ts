@@ -77,6 +77,7 @@ test("hook.ts answers a crossing with the JSON Claude Code accepts, and persists
 	assert.equal(parsed.hookSpecificOutput.hookEventName, "UserPromptSubmit");
 	assert.equal(typeof parsed.hookSpecificOutput.additionalContext, "string");
 	assert.match(parsed.hookSpecificOutput.additionalContext, /Load average:/);
+	assert.match(parsed.hookSpecificOutput.additionalContext, /^Disk free: .+ of .+ \(\d+% free\)\.$/m);
 
 	const second = await runHook(event.replace("UserPromptSubmit", "PostToolUse"), env);
 	assert.equal(second.code, 0);

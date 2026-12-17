@@ -22,6 +22,7 @@
 import { readLoad, type LoadSample } from "./load.ts";
 import { readMemory, type MemorySample } from "./memory.ts";
 import { readSwap, type SwapSample } from "./swap.ts";
+import { readDisk, type DiskSample } from "./disk.ts";
 import { readIoPressure, type IoPressureSample } from "./io.ts";
 import { readPower, nextBatteryBand, type PowerSample } from "./power.ts";
 import { formatCombinedReport, type Change } from "./report.ts";
@@ -46,6 +47,7 @@ export type HookDeps = {
 	readLoadImpl?: () => Promise<LoadSample>;
 	readMemoryImpl?: () => Promise<MemorySample>;
 	readSwapImpl?: () => Promise<SwapSample>;
+	readDiskImpl?: () => Promise<DiskSample>;
 	readIoPressureImpl?: () => Promise<IoPressureSample>;
 	readPowerImpl?: () => Promise<PowerSample>;
 	loadConfigImpl?: typeof loadConfig;
@@ -65,6 +67,7 @@ const UNAVAILABLE_LABEL: Record<Sensor, string> = {
 	load: "load average",
 	memory: "memory",
 	swap: "swap",
+	disk: "disk free space",
 	io: "I/O pressure",
 	power: "power",
 };
@@ -115,10 +118,11 @@ async function sampleAndReport(
 	const existed = await access(statePath(config.cacheDir, sessionId)).then(() => true, () => false);
 	const state = await readState(config.cacheDir, sessionId, now);
 
-	const [load, memory, swap, io, power] = await Promise.all([
+	const [load, memory, swap, disk, io, power] = await Promise.all([
 		deps.readLoadImpl(),
 		deps.readMemoryImpl(),
 		deps.readSwapImpl(),
+		deps.readDiskImpl(),
 		deps.readIoPressureImpl(),
 		deps.readPowerImpl(),
 	]);
@@ -129,6 +133,7 @@ async function sampleAndReport(
 	// not broken: the reader reports the absence as a reading.
 	for (const signal of SIGNALS) noteUnavailable(state, signal, samples[signal]);
 	noteUnavailable(state, "power", power);
+	noteUnavailable(state, "disk", disk);
 
 	const values: Array<[Signal, number | null, number]> = [
 		["load", load.available ? load.load1 : null, config.loadThreshold],
@@ -163,6 +168,7 @@ async function sampleAndReport(
 		load,
 		memory,
 		swap,
+		disk,
 		io,
 		power,
 		bands: state.bands,
@@ -186,6 +192,7 @@ export async function handleHook(input: unknown, deps: HookDeps = {}): Promise<H
 		readLoadImpl: deps.readLoadImpl ?? readLoad,
 		readMemoryImpl: deps.readMemoryImpl ?? readMemory,
 		readSwapImpl: deps.readSwapImpl ?? readSwap,
+		readDiskImpl: deps.readDiskImpl ?? readDisk,
 		readIoPressureImpl: deps.readIoPressureImpl ?? readIoPressure,
 		readPowerImpl: deps.readPowerImpl ?? readPower,
 		loadConfigImpl: deps.loadConfigImpl ?? loadConfig,

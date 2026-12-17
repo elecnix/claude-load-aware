@@ -10,6 +10,7 @@ import { formatBytes } from "./format.ts";
 import type { LoadSample } from "./load.ts";
 import type { MemorySample } from "./memory.ts";
 import type { SwapSample } from "./swap.ts";
+import type { DiskSample } from "./disk.ts";
 import type { IoPressureSample } from "./io.ts";
 import type { PowerSample, PowerSource, BatteryBand } from "./power.ts";
 import type { Band, Signal } from "./signals.ts";
@@ -24,6 +25,7 @@ export type Snapshot = {
 	load: LoadSample;
 	memory: MemorySample;
 	swap: SwapSample;
+	disk: DiskSample;
 	io: IoPressureSample;
 	power: PowerSample;
 	bands: Record<Signal, Band>;
@@ -80,7 +82,8 @@ function powerLine(sample: PowerSample, band: BatteryBand, changed: Map<Change["
 /**
  * Compose the one combined message for a sample. Every signal with a reading
  * gets a line, whether or not it changed, so one message carries the full
- * picture. A signal without a reading gets no line at all.
+ * picture. A signal without a reading gets no line at all. Free disk space has
+ * no band, so its line never names one.
  */
 export function formatCombinedReport(changes: Change[], snapshot: Snapshot): string {
 	const changed = new Map<Change["signal"], Change>();
@@ -88,7 +91,7 @@ export function formatCombinedReport(changes: Change[], snapshot: Snapshot): str
 
 	const lines: string[] = ["System resource update. Measurements only."];
 
-	const { load, memory, swap, io, power, bands, batteryBand, cpus } = snapshot;
+	const { load, memory, swap, disk, io, power, bands, batteryBand, cpus } = snapshot;
 	if (load.available) {
 		lines.push(
 			`Load average: ${load.load1.toFixed(2)} (1 min), ${load.load5.toFixed(2)} (5 min), ` +
@@ -104,6 +107,12 @@ export function formatCombinedReport(changes: Change[], snapshot: Snapshot): str
 		);
 	}
 	if (swap.available) lines.push(swapSentence(swap) + bandClause(changed.get("swap"), bands.swap));
+	if (disk.available) {
+		lines.push(
+			`Disk free: ${formatBytes(disk.freeBytes)} of ${formatBytes(disk.totalBytes)} ` +
+				`(${(disk.freeFraction * 100).toFixed(0)}% free).`,
+		);
+	}
 	if (io.available) lines.push(ioSentence(io) + bandClause(changed.get("io"), bands.io));
 	const powerText = powerLine(power, batteryBand, changed);
 	if (powerText) lines.push(powerText);
