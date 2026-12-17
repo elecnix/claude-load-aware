@@ -18,6 +18,7 @@ import { handleHook, SAMPLING_EVENTS, type HookDeps, type HookOutput } from "../
 import type { LoadSample } from "../src/load.ts";
 import type { MemorySample } from "../src/memory.ts";
 import type { SwapSample } from "../src/swap.ts";
+import type { DiskSample } from "../src/disk.ts";
 import type { IoPressureSample } from "../src/io.ts";
 import type { PowerSample, BatteryReading } from "../src/power.ts";
 import type { LoadAwareConfig } from "../src/config.ts";
@@ -38,6 +39,12 @@ function swapSample(fraction: number, totalBytes: number): SwapSample {
 	if (totalBytes === 0) return { available: true, totalBytes: 0, usedBytes: 0, usedFraction: 0, source: "/proc/meminfo" };
 	return { available: true, totalBytes, usedBytes: Math.round(totalBytes * fraction), usedFraction: fraction, source: "/proc/meminfo" };
 }
+const DISK_TOTAL = 460 * GIB;
+const DISK_FREE = Math.round(123.4 * GIB);
+function diskSample(freeBytes = DISK_FREE, totalBytes = DISK_TOTAL): DiskSample {
+	return { available: true, totalBytes, freeBytes, freeFraction: freeBytes / totalBytes, source: "statfs" };
+}
+const deadDisk = (): DiskSample => ({ available: false, totalBytes: 0, freeBytes: 0, freeFraction: 0, source: "unavailable", detail: "test: no sensor" });
 function ioSample(some10: number): IoPressureSample {
 	return { available: true, some10, full10: some10 / 4, source: "/proc/pressure/io" };
 }
@@ -74,8 +81,8 @@ function testConfig(cacheDir: string, overrides: Partial<LoadAwareConfig> = {}):
 
 async function makeHarness(overrides: Partial<LoadAwareConfig> = {}) {
 	const cacheDir = await mkdtemp(join(tmpdir(), "claude-load-aware-hook-"));
-	const box = { load1: 0.5, loadAvailable: true, memory: 0.3, swap: 0.1, swapTotal: 8 * GIB, io: 0.05, ioAvailable: true, battery: null as BatteryReading | null, powerAvailable: true };
-	const calls = { load: 0, memory: 0, swap: 0, io: 0, power: 0 };
+	const box = { load1: 0.5, loadAvailable: true, memory: 0.3, swap: 0.1, swapTotal: 8 * GIB, diskAvailable: true, io: 0.05, ioAvailable: true, battery: null as BatteryReading | null, powerAvailable: true };
+	const calls = { load: 0, memory: 0, swap: 0, disk: 0, io: 0, power: 0 };
 	const deps: HookDeps = {
 		readLoadImpl: async () => {
 			calls.load++;
@@ -88,6 +95,10 @@ async function makeHarness(overrides: Partial<LoadAwareConfig> = {}) {
 		readSwapImpl: async () => {
 			calls.swap++;
 			return swapSample(box.swap, box.swapTotal);
+		},
+		readDiskImpl: async () => {
+			calls.disk++;
+			return box.diskAvailable ? diskSample() : deadDisk();
 		},
 		readIoPressureImpl: async () => {
 			calls.io++;
@@ -209,6 +220,40 @@ test("a message reports every figure with its CPU count", async () => {
 	assert.match(body, /I\/O pressure: 5\.0% of wall time with at least one task stalled on I\/O, 1\.3% of wall time with every task stalled on I\/O, band normal\./);
 });
 
+test("the disk line carries a bandless measurement in every combined message", async () => {
+	const h = await makeHarness();
+	h.box.load1 = 5;
+	const body = text(await h.prompt())!;
+	assert.match(body, /^Disk free: 123\.4 GiB of 460\.0 GiB \(27% free\)\.$/m);
+	assert.doesNotMatch(body, /^Disk free:.*Band/m, "disk free has no band and no crossing");
+	assert.equal(body.match(/^Disk free:/gm)?.length, 1);
+});
+
+test("a disk reading alone never triggers a message", async () => {
+	const h = await makeHarness();
+	assert.equal(await h.prompt(), undefined);
+	assert.equal(await h.afterTool(), undefined);
+});
+
+test("an unavailable disk reading leaves the disk line out and is reported on stderr once per session", async () => {
+	const h = await makeHarness();
+	h.box.diskAvailable = false;
+	h.box.load1 = 5;
+	const written: string[] = [];
+	const original = console.error;
+	console.error = (...args: unknown[]) => void written.push(args.join(" "));
+	try {
+		const first = await h.prompt();
+		await h.afterTool();
+		await h.afterTool();
+		assert.match(text(first)!, /Load average:/);
+		assert.doesNotMatch(text(first)!, /Disk free/);
+	} finally {
+		console.error = original;
+	}
+	assert.equal(written.filter((line) => line.includes("disk free space unavailable")).length, 1);
+});
+
 test("escalation jumps to the justified band and recovery steps down one band per sample", async () => {
 	const h = await makeHarness();
 	h.box.load1 = 9;
@@ -281,7 +326,7 @@ test("every event except the two sampling ones is ignored without sampling", asy
 	for (const event of ["Stop", "SubagentStop", "PreToolUse", "PostToolUseFailure", "PostToolBatch", "SessionStart", "Notification", "PreCompact", "SessionEnd"]) {
 		assert.equal(await h.send(event), undefined, event);
 	}
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, disk: 0, io: 0, power: 0 });
 });
 
 test("a malformed or session-less input is ignored without sampling", async () => {
@@ -289,7 +334,7 @@ test("a malformed or session-less input is ignored without sampling", async () =
 	for (const bad of [null, "x", 42, {}, { hook_event_name: "PostToolUse" }, { hook_event_name: "PostToolUse", session_id: "" }, { session_id: "s" }]) {
 		assert.equal(await handleHook(bad, h.deps), undefined);
 	}
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, disk: 0, io: 0, power: 0 });
 });
 
 test("a disabled hook samples nothing and adds nothing", async () => {
@@ -297,7 +342,7 @@ test("a disabled hook samples nothing and adds nothing", async () => {
 	h.box.load1 = 50;
 	assert.equal(await h.prompt(), undefined);
 	assert.equal(await h.afterTool(), undefined);
-	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, io: 0, power: 0 });
+	assert.deepEqual(h.calls, { load: 0, memory: 0, swap: 0, disk: 0, io: 0, power: 0 });
 });
 
 test("an unreachable threshold keeps the hook quiet", async () => {
@@ -311,7 +356,7 @@ test("each sampling event takes exactly one sample of each sensor", async () => 
 	const h = await makeHarness();
 	await h.prompt();
 	await h.afterTool();
-	assert.deepEqual(h.calls, { load: 2, memory: 2, swap: 2, io: 2, power: 2 });
+	assert.deepEqual(h.calls, { load: 2, memory: 2, swap: 2, disk: 2, io: 2, power: 2 });
 });
 
 test("a message never tells the model what to do", async () => {

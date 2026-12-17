@@ -38,17 +38,17 @@ export type SessionState = {
 	updatedAt: number;
 };
 
-/** Every reader that can fail: the four band signals and the power reader. */
-export type Sensor = Signal | "power";
+/** Every reader that can fail: the four band signals, the power reader and the disk reader. */
+export type Sensor = Signal | "power" | "disk";
 
-const SENSORS: readonly Sensor[] = [...SIGNALS, "power"];
+const SENSORS: readonly Sensor[] = [...SIGNALS, "power", "disk"];
 
 export function freshState(now: number): SessionState {
 	return {
 		version: STATE_VERSION,
 		bands: { load: "normal", memory: "normal", swap: "normal", io: "normal" },
 		power: { band: "normal", source: null },
-		unavailableNotified: { load: false, memory: false, swap: false, io: false, power: false },
+		unavailableNotified: { load: false, memory: false, swap: false, io: false, power: false, disk: false },
 		updatedAt: now,
 	};
 }
